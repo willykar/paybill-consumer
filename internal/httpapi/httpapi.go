@@ -40,13 +40,14 @@ type Server struct {
 	DB               DB
 	Hub              *events.Hub
 	Log              *slog.Logger
-	WebhookSecret    string        // part of every webhook URL; Daraja does not sign callbacks
-	AdminToken       string        // Bearer token for POST /orders
-	AllowedIPs       []string      // optional allowlist for webhooks (e.g. Safaricom's published IPs)
-	TrustProxy       bool          // true behind Caddy: read the client IP from X-Forwarded-For
-	EnableValidation bool          // answer Daraja's validation callback by checking the reference
-	PingEvery        time.Duration // SSE keep-alive comment interval
-	Adapters         map[string]adapter.Parser
+	WebhookSecret    string                  // part of every webhook URL; Daraja does not sign callbacks
+	AdminToken       string                  // Bearer token for POST /orders
+	AllowedIPs       []string                // optional allowlist for webhooks (e.g. Safaricom's published IPs)
+	TrustProxy       bool                    // true behind Caddy: read the client IP from X-Forwarded-For
+	EnableDaraja     bool                    // serve the Safaricom Daraja C2B endpoints (off for bank-only setups)
+	EnableValidation bool                    // answer Daraja's validation callback by checking the reference
+	PingEvery        time.Duration           // SSE keep-alive comment interval
+	Adapters         map[string]adapter.Bank // served at /webhook/{secret}/{name}
 }
 
 const maxBody = 64 << 10
@@ -55,9 +56,11 @@ func (s *Server) Routes() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) })
 	mux.HandleFunc("GET /readyz", s.readyz)
-	mux.HandleFunc("POST /webhook/{secret}/daraja/confirmation", s.guard(s.darajaConfirmation))
-	mux.HandleFunc("POST /webhook/{secret}/daraja/validation", s.guard(s.darajaValidation))
-	mux.HandleFunc("POST /webhook/{secret}/{adapter}", s.guard(s.genericWebhook))
+	if s.EnableDaraja {
+		mux.HandleFunc("POST /webhook/{secret}/daraja/confirmation", s.guard(s.darajaConfirmation))
+		mux.HandleFunc("POST /webhook/{secret}/daraja/validation", s.guard(s.darajaValidation))
+	}
+	mux.HandleFunc("POST /webhook/{secret}/{adapter}", s.guard(s.bankWebhook))
 	mux.HandleFunc("GET /orders/{ref}", s.getOrder)
 	mux.HandleFunc("POST /orders", s.createOrder)
 	mux.HandleFunc("GET /events", s.events)
@@ -95,17 +98,19 @@ func (s *Server) clientIP(r *http.Request) string {
 }
 
 // ingest is shared by every webhook: log raw, parse, enqueue. ok=false means the provider should retry.
-func (s *Server) ingest(r *http.Request, source string, parse adapter.Parser) (p payment.Incoming, parseErr error, ok bool) {
-	body, err := io.ReadAll(http.MaxBytesReader(nil, r.Body, maxBody))
-	if err != nil {
-		return p, fmt.Errorf("read body: %w", err), true
-	}
+// A parse error wrapping adapter.ErrIgnored (a failed payment, a debit) is stored but never enqueued.
+func (s *Server) ingest(r *http.Request, source string, body []byte, parse adapter.Parser) (p payment.Incoming, parseErr error, ok bool) {
 	eventID, err := s.DB.LogWebhook(r.Context(), source, s.clientIP(r), body)
 	if err != nil {
 		s.Log.Error("could not store webhook", "source", source, "err", err)
 		return p, nil, false // nothing was saved: make the provider retry
 	}
 	p, parseErr = parse(body)
+	if errors.Is(parseErr, adapter.ErrIgnored) {
+		s.Log.Info("notification stored, not credited", "event_id", eventID, "source", source, "reason", parseErr)
+		_ = s.DB.MarkWebhook(r.Context(), eventID, p.TxID, parseErr)
+		return p, parseErr, true
+	}
 	if parseErr != nil {
 		s.Log.Warn("unparseable webhook kept for review", "event_id", eventID, "source", source, "err", parseErr)
 		_ = s.DB.MarkWebhook(r.Context(), eventID, "", parseErr)
@@ -125,7 +130,12 @@ func (s *Server) ingest(r *http.Request, source string, parse adapter.Parser) (p
 // darajaConfirmation: the money has already moved. Accept everything we managed to store (even a body we
 // could not parse is kept in webhook_events for a human), and ask Daraja to retry only if storing failed.
 func (s *Server) darajaConfirmation(w http.ResponseWriter, r *http.Request) {
-	if _, _, ok := s.ingest(r, "daraja_confirmation", daraja.Parse); !ok {
+	body, err := readBody(r)
+	if err != nil {
+		http.Error(w, "body too large or unreadable", http.StatusBadRequest)
+		return
+	}
+	if _, _, ok := s.ingest(r, "daraja_confirmation", body, daraja.Parse); !ok {
 		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"ResultCode": 1, "ResultDesc": "Temporarily unavailable"})
 		return
 	}
@@ -139,7 +149,7 @@ func (s *Server) darajaValidation(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, daraja.Accepted)
 		return
 	}
-	body, err := io.ReadAll(http.MaxBytesReader(nil, r.Body, maxBody))
+	body, err := readBody(r)
 	if err != nil {
 		writeJSON(w, http.StatusOK, daraja.Accepted) // never block a payment because of our own read error
 		return
@@ -158,22 +168,43 @@ func (s *Server) darajaValidation(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, daraja.RejectInvalidAcct)
 }
 
-func (s *Server) genericWebhook(w http.ResponseWriter, r *http.Request) {
+// bankWebhook serves every registered adapter: KCB, Equity, Co-op, generic. Authentication runs on the
+// raw request before anything is stored, so a forged call leaves no trace in the ledger tables.
+func (s *Server) bankWebhook(w http.ResponseWriter, r *http.Request) {
 	name := r.PathValue("adapter")
-	parse, found := s.Adapters[name]
+	bank, found := s.Adapters[name]
 	if !found {
 		http.NotFound(w, r)
 		return
 	}
-	_, parseErr, ok := s.ingest(r, name, parse)
+	body, err := readBody(r)
+	if err != nil {
+		http.Error(w, "body too large or unreadable", http.StatusBadRequest)
+		return
+	}
+	if bank.Auth != nil {
+		if err := bank.Auth(r, body); err != nil {
+			s.Log.Warn("webhook failed authentication", "adapter", name, "ip", s.clientIP(r))
+			w.Header().Set("WWW-Authenticate", `Basic realm="paybill"`)
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+	}
+	p, parseErr, ok := s.ingest(r, name, body, bank.Parse)
 	switch {
 	case !ok:
 		http.Error(w, "temporarily unavailable, retry", http.StatusServiceUnavailable)
-	case parseErr != nil:
+	case parseErr != nil && !errors.Is(parseErr, adapter.ErrIgnored) && !bank.AcceptUnparseable:
 		http.Error(w, parseErr.Error(), http.StatusBadRequest) // stored for review; do not retry
+	case bank.Ack != nil:
+		writeJSON(w, http.StatusOK, bank.Ack(p))
 	default:
 		writeJSON(w, http.StatusOK, map[string]string{"status": "accepted"})
 	}
+}
+
+func readBody(r *http.Request) ([]byte, error) {
+	return io.ReadAll(http.MaxBytesReader(nil, r.Body, maxBody))
 }
 
 func (s *Server) getOrder(w http.ResponseWriter, r *http.Request) {

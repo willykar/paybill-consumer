@@ -73,8 +73,8 @@ const darajaBody = `{"TransactionType":"Pay Bill","TransID":"RKT1","TransTime":"
 
 func newServer(db *fakeDB) (*Server, http.Handler) {
 	s := &Server{DB: db, Hub: events.NewHub(), Log: slog.New(slog.NewTextHandler(io.Discard, nil)),
-		WebhookSecret: secret, AdminToken: "admin-token", PingEvery: time.Hour,
-		Adapters: map[string]adapter.Parser{"generic": generic.Parse}}
+		WebhookSecret: secret, AdminToken: "admin-token", PingEvery: time.Hour, EnableDaraja: true,
+		Adapters: map[string]adapter.Bank{"generic": {Parse: generic.Parse}}}
 	return s, s.Routes()
 }
 

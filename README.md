@@ -1,11 +1,12 @@
 # paybill-consumer
 
-A small, reliable M-Pesa Paybill / bank payment consumer in **Go + PostgreSQL**, built to run on a
+A small, reliable consumer for **bank payment notifications** (KCB, Equity, Co-op: customers paying
+through the banks' M-Pesa paybills) and, optionally, Safaricom Daraja C2B, in **Go + PostgreSQL**, built to run on a
 single 1 GB VM (Oracle Cloud Always Free) with nothing else: no Redis, no Kafka, no queue service.
 PostgreSQL is the database, the job queue (`FOR UPDATE SKIP LOCKED`) and the event bus (`LISTEN/NOTIFY`).
 
 ```
-Safaricom Daraja / bank ──HTTPS──▶ Caddy ──▶ webhook handler ──▶ webhook_events (raw body, always)
+KCB / Equity / Co-op ──HTTPS──▶ Caddy ──▶ webhook handler ──▶ webhook_events (raw body, always)
                                                    │
                                                    └─▶ payment_jobs  (INSERT … ON CONFLICT (tx_id) DO NOTHING)
                                                             │ pg_notify('new_payment')
@@ -19,7 +20,7 @@ Safaricom Daraja / bank ──HTTPS──▶ Caddy ──▶ webhook handler ─
 
 ## What it guarantees
 
-- **A payment is credited exactly once.** Providers retry callbacks; the receipt code (`TransID`) is a
+- **A payment is credited exactly once.** Banks retry notifications; the bank's transaction id is a
   unique key, so a retry is recognised and acknowledged without touching the balance.
 - **Nothing the provider sends is lost.** The raw body is written to `webhook_events` before any parsing.
   A body that cannot be parsed is kept for a human and still acknowledged; if the database is down the
@@ -40,8 +41,11 @@ Safaricom Daraja / bank ──HTTPS──▶ Caddy ──▶ webhook handler ─
 cmd/paybill/              main: HTTP server, worker pool, outbox sender, LISTEN bridge; `paybill migrate`
 internal/
   adapter/                Parser type: provider JSON -> payment.Incoming
-    daraja/               Safaricom C2B confirmation/validation (EAT timestamps, string amounts)
-    generic/              a simple JSON format for banks / your own systems
+    kcb/                  KCB Buni IPN (+ optional RSA Signature check)
+    equity/               Equity Jenga IPN (Basic auth; failed transactions ignored)
+    coop/                 Co-op Bank account-event IPN (Basic auth; debits ignored)
+    generic/              our own simple JSON format, for your own systems
+    daraja/               Safaricom C2B confirmation/validation (off unless ENABLE_DARAJA=true)
   payment/                provider-neutral payment, reference normalisation, ledger rules (Apply)
   money/                  "1,500.00" <-> 150000 cents, no floats
   store/                  PostgreSQL: enqueue, ProcessNext, outbox, orders (integration-tested)
@@ -73,12 +77,13 @@ curl -X POST localhost:8080/orders -H "Authorization: Bearer $ADMIN_TOKEN" \
 # 2. in another terminal: live updates for that order
 curl -N "localhost:8080/events?ref=HSE12A"
 
-# 3. a Daraja C2B confirmation (send it twice: the second is recognised as a duplicate)
-curl -X POST "localhost:8080/webhook/$WEBHOOK_SECRET/daraja/confirmation" -d '{
-  "TransactionType":"Pay Bill","TransID":"RKTQDM7W6S","TransTime":"20261207143000",
-  "TransAmount":"1500.00","BusinessShortCode":"600000","BillRefNumber":"hse 12a",
-  "MSISDN":"2547XXXXXX89","FirstName":"JOHN"}'
-# -> {"ResultCode":0,"ResultDesc":"Accepted"}
+# 3. an Equity IPN (needs EQUITY_IPN_USER/PASSWORD set; send it twice: the second is a duplicate)
+curl -u "$EQUITY_IPN_USER:$EQUITY_IPN_PASSWORD" -X POST "localhost:8080/webhook/$WEBHOOK_SECRET/equity" -d '{
+  "callbackType":"IPN","customer":{"name":"John Doe","mobileNumber":"254712345678"},
+  "transaction":{"date":"2026-12-08 14:30:00","reference":"328411183176","paymentMode":"MPESA",
+  "amount":1500,"currency":"KES","billNumber":"hse 12a","status":"SUCCESS"},
+  "bank":{"reference":"328411183176"}}'
+# -> {"status":"accepted"}
 
 # 4. the order
 curl localhost:8080/orders/HSE12A
@@ -88,22 +93,51 @@ curl localhost:8080/orders/HSE12A
 
 | Method | Path | Purpose |
 |---|---|---|
-| POST | `/webhook/{secret}/daraja/confirmation` | Daraja C2B confirmation (money has moved) |
-| POST | `/webhook/{secret}/daraja/validation` | Daraja C2B validation (rejects unknown references when `ENABLE_VALIDATION=true`) |
-| POST | `/webhook/{secret}/{adapter}` | other providers, e.g. `/generic` |
+| POST | `/webhook/{secret}/kcb` | KCB Buni IPN (`ENABLE_KCB=true`) |
+| POST | `/webhook/{secret}/equity` | Equity Jenga IPN, Basic auth (`EQUITY_IPN_USER/PASSWORD`) |
+| POST | `/webhook/{secret}/coop` | Co-op Bank IPN, Basic auth (`COOP_IPN_USER/PASSWORD`) |
+| POST | `/webhook/{secret}/generic` | our own JSON format (`ENABLE_GENERIC`, on by default) |
+| POST | `/webhook/{secret}/daraja/confirmation`, `/validation` | Safaricom C2B (`ENABLE_DARAJA=true`) |
 | POST | `/orders` | create an order (Bearer `ADMIN_TOKEN`) |
 | GET | `/orders/{ref}` | order status and amounts |
 | GET | `/events?ref=` | Server-Sent Events stream of order updates |
 | GET | `/healthz`, `/readyz` | liveness, and readiness (database reachable) |
 
-A wrong `{secret}` returns 404, so the endpoint does not reveal itself. Daraja does not sign its callbacks,
-which is why the secret path, HTTPS and an optional IP allowlist (`ALLOWED_IPS`) are the protection.
+A wrong `{secret}` returns 404, so the endpoint does not reveal itself. A bank that is not configured has
+no endpoint at all. Bank credentials are checked **before** anything is stored.
 
-### Adding a bank
+## Banks
 
-Write a `func(body []byte) (payment.Incoming, error)` in `internal/adapter/<bank>/`, register it in
-`cmd/paybill/main.go` (`Adapters: {"kcb": kcb.Parse}`), and give the bank
-`https://<domain>/webhook/<secret>/kcb`. Nothing past the adapter knows any provider's field names.
+| | KCB (Buni IPN) | Equity (Jenga IPN) | Co-op (account-event IPN) |
+|---|---|---|---|
+| Sign-up | email a signed request letter to KCB Buni with your account/till and HTTPS URL | JengaHQ > Settings > IPN: URL + username + password | registered with Co-op; you give them URL + credentials |
+| Authentication | `Signature` header (RSA, KCB's key; optional here) + secret path | HTTP Basic | HTTP Basic |
+| Transaction id (dedupe key) | `transactionReference` | `transaction.reference` | `TransactionId` |
+| Customer's reference | `customerReference` | `transaction.billNumber` | first of `CustMemoLine1-3`, `Narration` (unconfirmed) |
+| Amount | string `"100.00"` | JSON number `150` (read as text, never a float) | string `"22459.0"` |
+| Not credited | - | `status` other than `SUCCESS` | `EventType` other than `CREDIT` |
+| Reply | `{"transactionID","statusCode":0,"statusMessage"}` | `{"status":"accepted"}` | `{"MessageCode":"200","Message"}` |
+
+**Where the formats come from.** Equity's is Jenga's published IPN spec. KCB and Co-op hand their specs
+to merchants at registration; these adapters follow the formats integrators document. Before going live
+with any bank, send one real (sandbox or small) payment and read it in `webhook_events`:
+
+- **Co-op**: the spec does not say which field carries the customer's reference. If yours is elsewhere,
+  payments park as `unmatched` with an alert (nothing is lost); change `refFields` in
+  `internal/adapter/coop/coop.go`.
+- **KCB**: get KCB's public key and confirm the signature scheme (assumed: base64 RSA PKCS#1 v1.5 over
+  SHA-256 of the raw body) before setting `KCB_PUBLIC_KEY_FILE`, or genuine notifications will be refused.
+  Without it, KCB is protected by the secret path, HTTPS and `ALLOWED_IPS`.
+
+A body that cannot be parsed is stored and still acknowledged, because banks redeliver anything that is
+not a 2xx. Failed payments and debits are stored and acknowledged, never credited.
+
+### Adding another bank
+
+Write a `Parse(body []byte) (payment.Incoming, error)` in `internal/adapter/<bank>/` (return an error
+wrapping `adapter.ErrIgnored` for notifications that must not be credited), wrap it in an `adapter.Bank`
+with its auth and reply in `bankAdapters` in `cmd/paybill/main.go`, and give the bank
+`https://<domain>/webhook/<secret>/<bank>`. Nothing past the adapter knows any bank's field names.
 
 ## Configuration
 
@@ -136,8 +170,8 @@ limit, the outbox, raw-body logging, NOTIFY delivery after commit, and six concu
 6. **Open ports 80 and 443 in both firewalls**: the Oracle Cloud security list / NSG *and* the VM's own
    iptables (Oracle's Ubuntu images block everything but 22 by default). Never open 5432.
 7. **Backups**: install `deploy/backup.sh` in the postgres user's cron and copy the dumps off the VM.
-8. **Daraja**: register the confirmation and validation URLs (sandbox first), send a test payment,
-   and confirm it appears in `webhook_events`, then `payment_jobs`, then on the order.
+8. **Banks**: register `https://<domain>/webhook/<secret>/<bank>` with each bank, send one small real
+   payment, and confirm it appears in `webhook_events`, then `payment_jobs`, then on the order.
 
 ## Operations
 
