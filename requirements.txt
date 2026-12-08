@@ -1,0 +1,26 @@
+# paybill-consumer - what you need installed
+#
+# This is a Go project, so there is no pip-style requirements file for the code itself:
+# Go library dependencies are pinned in go.mod / go.sum and fetched by `go build`.
+# This file lists the SYSTEM requirements instead.
+
+# --- Build / development -------------------------------------------------
+go >= 1.25                    # https://go.dev/dl/  (uses net/http method patterns and log/slog)
+postgresql >= 15              # 16-18 tested; any version with LISTEN/NOTIFY and SKIP LOCKED (9.5+) works
+git
+
+# --- Production VM (Oracle Cloud Always Free, 1 GB RAM, Ubuntu 22.04/24.04) ---
+postgresql >= 15              # on the same VM, listening on localhost only
+caddy >= 2.7                  # HTTPS (automatic Let's Encrypt) + reverse proxy to 127.0.0.1:8080
+systemd                       # runs the service with Restart=always (deploy/paybill.service)
+cron                          # nightly pg_dump (deploy/backup.sh)
+1 GB swap file                # strongly recommended on a 1 GB VM
+
+# --- Go module dependencies (for reference; the source of truth is go.mod) ---
+# github.com/jackc/pgx/v5 v5.13.0   PostgreSQL driver, connection pool, LISTEN/NOTIFY
+# everything else is the Go standard library
+
+# --- External accounts ---------------------------------------------------
+# Safaricom Daraja app (sandbox first) with C2B confirmation/validation URLs registered
+# a domain name pointing at the VM (Daraja requires a public HTTPS callback URL)
+# optional: any incoming-webhook URL for alerts (Slack, Discord, an email relay)

@@ -1,0 +1,21 @@
+# /etc/caddy/Caddyfile - replace pay.example.com with your domain (an A record pointing at the VM).
+# Caddy fetches and renews the Let's Encrypt certificate by itself; ports 80 and 443 must be open.
+
+pay.example.com {
+	encode gzip
+
+	# Live order updates: do not buffer the event stream.
+	@sse path /events
+	reverse_proxy @sse 127.0.0.1:8080 {
+		flush_interval -1
+	}
+
+	reverse_proxy 127.0.0.1:8080
+
+	log {
+		output file /var/log/caddy/paybill.log {
+			roll_size 10mb
+			roll_keep 5
+		}
+	}
+}

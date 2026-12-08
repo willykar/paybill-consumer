@@ -1,0 +1,32 @@
+# /etc/systemd/system/paybill.service
+#   sudo systemctl daemon-reload && sudo systemctl enable --now paybill
+#   journalctl -u paybill -f
+[Unit]
+Description=Paybill consumer (webhooks, workers, SSE)
+After=network-online.target postgresql.service
+Wants=network-online.target
+Requires=postgresql.service
+
+[Service]
+User=paybill
+Group=paybill
+WorkingDirectory=/opt/paybill
+EnvironmentFile=/opt/paybill/.env
+ExecStartPre=/opt/paybill/paybill migrate
+ExecStart=/opt/paybill/paybill
+Restart=always
+RestartSec=3
+# SIGTERM lets in-flight payment transactions commit; the binary stops within ~20 s.
+KillSignal=SIGTERM
+TimeoutStopSec=30
+MemoryMax=200M
+
+# Hardening
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+ReadWritePaths=/opt/paybill
+
+[Install]
+WantedBy=multi-user.target

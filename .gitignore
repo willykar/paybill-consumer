@@ -1,0 +1,7 @@
+/paybill
+/paybill.exe
+/bin/
+.env
+*.log
+*.sql.gz
+coverage.out
